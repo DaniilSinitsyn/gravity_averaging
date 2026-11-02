@@ -1,0 +1,24 @@
+cmake_minimum_required(VERSION 3.18)
+project(refsampson LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+find_package(colmap REQUIRED)
+find_package(Ceres REQUIRED)
+find_package(Eigen3 REQUIRED)
+find_package(pybind11 REQUIRED)
+include(FetchContent)
+FetchContent_Declare(poselib
+  URL https://github.com/PoseLib/PoseLib/archive/fa7280fee27f97aff31ae7f98bab7f583fac7d08.zip
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(poselib)
+if(EXISTS "${poselib_SOURCE_DIR}/benchmark")
+  file(RENAME "${poselib_SOURCE_DIR}/benchmark" "${poselib_SOURCE_DIR}/poselib_benchmark")
+endif()
+pybind11_add_module(refsampson bindings.cc src/gravity_sampson.cc src/gravity_averaging.cc)
+# The sources include "colmap/estimators/<file>.h"; satisfy that from the
+# research tree's own layout so nothing in them has to change.
+target_include_directories(refsampson PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  /home/wiss/sida/projects/gravity_colmap/colmap_latest/src)
+target_link_libraries(refsampson PRIVATE colmap::colmap Eigen3::Eigen Ceres::ceres PoseLib::PoseLib)
