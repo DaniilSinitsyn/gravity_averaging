@@ -92,6 +92,8 @@ struct Args {
   double focal_prior_rel_sigma = -1.0;
   double dist_prior_sigma = -1.0;
   int max_solver_iters = -1;
+  int linear_solver = -1;
+  int analytic = -1;
   // The pair gates. Exposed because they decide how much of the view graph
   // survives, and a change to them moves results without touching the solver.
   double min_inlier_ratio = -1.0;
@@ -200,6 +202,9 @@ void PrintUsage() {
       "  --focal_prior_rel_sigma D   Relative focal prior sigma.\n"
       "  --dist_prior_sigma D        Distortion prior sigma.\n"
       "  --max_solver_iters N        Ceres iterations in the global stage.\n"
+      "  --linear_solver N           Global solves: 0 sparse normal Cholesky\n"
+      "                              (default), 3 Schur over per-pair blocks.\n"
+      "  --analytic 0|1              Analytic Sampson Jacobians (default 1).\n"
       "  --dump_inputs PATH          Write the solver inputs (node order,\n"
       "                              calib seed, centre/scale, gravity prior,\n"
       "                              sigmas, pair list and correspondence\n"
@@ -278,6 +283,10 @@ bool ParseArgs(int argc, char** argv, Args* args) {
       args->dist_prior_sigma = std::stod(value());
     else if (key == "--max_solver_iters")
       args->max_solver_iters = std::stoi(value());
+    else if (key == "--linear_solver")
+      args->linear_solver = std::stoi(value());
+    else if (key == "--analytic")
+      args->analytic = std::stoi(value());
     else if (key == "--dump_inputs") args->dump_inputs = value();
     else if (key == "--median_calib_init")
       args->median_calib_init = std::stoi(value());
@@ -705,6 +714,8 @@ int Run(int argc, char** argv) {
     options.focal_prior_rel_sigma = args.focal_prior_rel_sigma;
   if (args.dist_prior_sigma > 0) options.dist_prior_sigma = args.dist_prior_sigma;
   if (args.max_solver_iters > 0) options.max_solver_iters = args.max_solver_iters;
+  if (args.linear_solver >= 0) options.linear_solver = args.linear_solver;
+  if (args.analytic >= 0) options.use_analytic_sampson = args.analytic != 0;
   if (args.min_inlier_ratio >= 0.0)
     options.min_inlier_ratio = args.min_inlier_ratio;
   if (args.pair_gate_factor > 0.0)
@@ -756,6 +767,7 @@ int Run(int argc, char** argv) {
          << "opt max_solver_iters " << options.max_solver_iters << "\n"
          << "opt use_hartley_init " << options.use_hartley_init << "\n"
          << "opt use_analytic_sampson " << options.use_analytic_sampson << "\n"
+         << "opt linear_solver " << options.linear_solver << "\n"
          << "opt global_rounds " << options.global_rounds << "\n"
          << "opt num_threads " << options.num_threads << "\n";
     for (int n = 0; n < num_nodes; ++n) {

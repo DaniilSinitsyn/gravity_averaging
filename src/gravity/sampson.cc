@@ -9,6 +9,8 @@
 #include "colmap/util/logging.h"
 #include "colmap/util/threading.h"
 
+#include <cstdlib>
+#include <thread>
 #include <algorithm>
 #include <limits>
 #include <sstream>
@@ -36,13 +38,13 @@ namespace colmap {}  // Named here so the using-directive below is valid
 
 namespace gravity_averaging {
 
-// Ceres cannot take -1; the historical value was 8. The per-pair ThreadPool
-// CAN take -1, which is its own kMaxNumThreads, so it is passed straight
-// through and keeps taking every hardware thread by default.
+// Ceres cannot take -1, so -1 maps to every hardware thread, the same as the
+// per-pair ThreadPool's own kMaxNumThreads (which it is passed straight to).
 namespace {
-constexpr int kDefaultCeresThreads = 8;
 inline int CeresThreads(int num_threads) {
-  return num_threads > 0 ? num_threads : kDefaultCeresThreads;
+  if (num_threads > 0) return num_threads;
+  const int hw = static_cast<int>(std::thread::hardware_concurrency());
+  return hw > 0 ? hw : 1;
 }
 }  // namespace
 
@@ -652,7 +654,7 @@ void RunGlobalGravitySampson(const std::vector<PairObservation>& pairs,
     ceres::Solve(solver_options, &problem, &summary);
     LOG(INFO) << "Global gravity Sampson round " << round + 1 << "/"
               << options.global_rounds << " (factor " << factor << ", "
-              << num_residuals << " residuals): " << summary.BriefReport();
+              << num_residuals << " residuals): " << (std::getenv("GA_FULL_REPORT") ? summary.FullReport() : summary.BriefReport());
 
     // Laplace posterior on the gravity blocks via Schur marginalization of the
     // per-pair pose (and beta) nuisances — scales to large graphs where
@@ -1156,6 +1158,13 @@ double RunGlobalGravityCalibSampsonImpl(
     // never reallocates after cost blocks reference &gpairs[.].
     std::vector<GravityPair<K>> gpairs;
     gpairs.reserve(pairs.size());
+    // Schur path: (yaw, t) live in one 4-vector per pair (see
+    // GravityPairAnalyticPoseCost); copied back into yaw/tvec after the solve.
+    const bool schur =
+        options.use_analytic_sampson && options.linear_solver != 0 &&
+        options.linear_solver != 2;
+    std::vector<Eigen::Vector4d> pose4(pairs.size());
+    std::vector<size_t> gpair_index;
     size_t num_residuals = 0;
     for (size_t p = 0; p < pairs.size(); ++p) {
       if (!poses[p].success) continue;
@@ -1172,8 +1181,14 @@ double RunGlobalGravityCalibSampsonImpl(
       gp.j = j;
       gp.g_i = gravity[i].data();
       gp.g_j = gravity[j].data();
-      gp.yaw = &yaw[p];
-      gp.t = tvec[p].data();
+      if (schur) {
+        pose4[p] << yaw[p], tvec[p];
+        gp.yaw = &pose4[p][0];
+        gp.t = &pose4[p][1];
+      } else {
+        gp.yaw = &yaw[p];
+        gp.t = tvec[p].data();
+      }
       gp.c_i = calib[ci].data();
       gp.c_j = calib[cj].data();
       // The condition the solver actually needs is POINTER ALIASING, not the
@@ -1204,13 +1219,14 @@ double RunGlobalGravityCalibSampsonImpl(
       if (!gp.px_i.empty()) {
         num_residuals += gp.px_i.size();
         gpairs.push_back(std::move(gp));
+        gpair_index.push_back(p);
       }
     }
 
     ceres::Problem::Options problem_options;
     problem_options.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
     problem_options.cost_function_ownership = ceres::TAKE_OWNERSHIP;
-    GravitySampsonEvalCallback<K> eval_cb(&gpairs);
+    GravitySampsonEvalCallback<K> eval_cb(&gpairs, options.num_threads);
     if (options.use_analytic_sampson) {
       problem_options.evaluation_callback = &eval_cb;
     }
@@ -1221,7 +1237,17 @@ double RunGlobalGravityCalibSampsonImpl(
       GravityPair<K>& gp = gpairs[g];
       const int mk = static_cast<int>(gp.px_i.size());
       for (int k = 0; k < mk; ++k) {
-        if (options.use_analytic_sampson) {
+        if (schur) {
+          if (gp.shared) {
+            problem.AddResidualBlock(
+                new GravityPairAnalyticPoseSharedCost<K>(&gp, k), loss.get(),
+                gp.g_i, gp.g_j, gp.yaw, gp.c_i);
+          } else {
+            problem.AddResidualBlock(
+                new GravityPairAnalyticPoseCost<K>(&gp, k), loss.get(),
+                gp.g_i, gp.g_j, gp.yaw, gp.c_i, gp.c_j);
+          }
+        } else if (options.use_analytic_sampson) {
           if (gp.shared) {
             problem.AddResidualBlock(
                 new GravityPairAnalyticSharedCost<K>(&gp, k), loss.get(),
@@ -1247,7 +1273,13 @@ double RunGlobalGravityCalibSampsonImpl(
               loss.get(), gp.g_i, gp.g_j, gp.yaw, gp.t, gp.c_i, gp.c_j);
         }
       }
-      SetManifold(&problem, gp.t, CreateSphereManifold<3>());
+      if (schur) {
+        problem.SetManifold(
+            gp.yaw, new ceres::ProductManifold<ceres::EuclideanManifold<1>,
+                                               ceres::SphereManifold<3>>());
+      } else {
+        SetManifold(&problem, gp.t, CreateSphereManifold<3>());
+      }
     }
 
     // Fixed calib sub-indices for this step (focal=0, center=1,2, poly=3..K-1).
@@ -1308,12 +1340,12 @@ double RunGlobalGravityCalibSampsonImpl(
                                        : ceres::SPARSE_SCHUR;
         // Eliminate the per-pair (yaw, t) blocks first (group 0), leaving the
         // small shared gravity + calib system (group 1) — the BA Schur split.
+        // Requires the merged (yaw, t) block: the eliminated group must be
+        // an independent set.
         auto* ord = new ceres::ParameterBlockOrdering;
         for (size_t g = 0; g < gpairs.size(); ++g) {
           if (problem.HasParameterBlock(gpairs[g].yaw))
             ord->AddElementToGroup(gpairs[g].yaw, 0);
-          if (problem.HasParameterBlock(gpairs[g].t))
-            ord->AddElementToGroup(gpairs[g].t, 0);
         }
         for (int n = 0; n < num_nodes; ++n) {
           if (problem.HasParameterBlock(gravity[n].data()))
@@ -1330,8 +1362,19 @@ double RunGlobalGravityCalibSampsonImpl(
       default:
         solver_options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
     }
+    if (!schur && (options.linear_solver == 1 || options.linear_solver == 3)) {
+      // Separate yaw/t blocks cannot be Schur-eliminated; fall back.
+      solver_options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
+      solver_options.linear_solver_ordering.reset();
+    }
     ceres::Solver::Summary summary;
     ceres::Solve(solver_options, &problem, &summary);
+    if (schur) {
+      for (const size_t p : gpair_index) {
+        yaw[p] = pose4[p][0];
+        tvec[p] = pose4[p].tail<3>();
+      }
+    }
     // Calib snapshot after this step (shared mode: calib[0]) so the caller can
     // compare ours AFTER the first global Sampson (~PRaDA's single stage) vs
     // AFTER the full staged pipeline. focal in pixels = calib[0]*scale; the
@@ -1346,7 +1389,7 @@ double RunGlobalGravityCalibSampsonImpl(
               << num_residuals << " res): f="
               << calib[c0][0] * center_scale(c0, 2) << "px pp=("
               << calib[c0][1] << "," << calib[c0][2] << ") dist=[" << dist.str()
-              << "]; " << summary.BriefReport();
+              << "]; " << (std::getenv("GA_FULL_REPORT") ? summary.FullReport() : summary.BriefReport());
   }
 
   for (int n = 0; n < num_nodes; ++n) gravity[n].normalize();
@@ -1576,13 +1619,30 @@ double RunGravityCalibPipelineB(
         round == 0 ? options.inlier_thresh_first
                    : std::sqrt(options.inlier_thresh_first *
                                options.inlier_thresh_final);
+    // Analytic path: per-pair caches filled once per evaluation point by the
+    // callback, residual blocks only copy (FundamentalPairAnalytic*Cost).
+    const bool analytic = options.use_analytic_sampson;
+    std::vector<FundamentalPair<K>> fpairs;
+    fpairs.reserve(pairs.size());
+    PairCacheEvalCallback<FundamentalPair<K>> fcb(&fpairs, options.num_threads);
     ceres::Problem::Options popt;
     popt.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+    if (analytic) popt.evaluation_callback = &fcb;
     ceres::Problem problem(popt);
     auto loss = std::make_unique<ceres::CauchyLoss>(options.cauchy_scale);
     size_t num_res = 0;
     for (size_t p = 0; p < pairs.size(); ++p) {
       if (!ok[p]) continue;
+      if (analytic) {
+        FundamentalPair<K> fp;
+        fp.F = Fs[p].data();
+        fp.c_i = calib[bk(pairs[p].node_i)].data();
+        fp.c_j = calib[bk(pairs[p].node_j)].data();
+        fp.shared = (fp.c_i == fp.c_j);
+        fp.scale_i = center_scale(pairs[p].node_i, 2);
+        fp.scale_j = center_scale(pairs[p].node_j, 2);
+        fpairs.push_back(std::move(fp));
+      }
       const int i = pairs[p].node_i;
       const int j = pairs[p].node_j;
       const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> F(
@@ -1615,6 +1675,13 @@ double RunGravityCalibPipelineB(
         if (std::abs(SampsonErrorJac<double>(F, ri, rj, Ji, Jj)) > thresh) {
           continue;
         }
+        if (analytic) {
+          FundamentalPair<K>& fp = fpairs.back();
+          fp.px_i.push_back(px1[p][k]);
+          fp.px_j.push_back(px2[p][k]);
+          ++added;
+          continue;
+        }
         // Ceres forbids the same parameter block twice in one residual, so
         // same-camera pairs MUST use the single-block functor.
         if (bk(i) == bk(j)) {
@@ -1632,6 +1699,25 @@ double RunGravityCalibPipelineB(
               calib[bk(j)].data());
         }
         ++added;
+      }
+      if (analytic) {
+        if (added == 0) {
+          fpairs.pop_back();
+        } else {
+          // Cost blocks hold &fpairs[.]; reserve() above keeps it stable.
+          const FundamentalPair<K>& fp = fpairs.back();
+          for (int k = 0; k < added; ++k) {
+            if (fp.shared) {
+              problem.AddResidualBlock(
+                  new FundamentalPairAnalyticSharedCost<K>(&fp, k), loss.get(),
+                  fp.F, fp.c_i);
+            } else {
+              problem.AddResidualBlock(
+                  new FundamentalPairAnalyticCost<K>(&fp, k), loss.get(), fp.F,
+                  fp.c_i, fp.c_j);
+            }
+          }
+        }
       }
       if (added > 0) {
         problem.SetManifold(Fs[p].data(), new ceres::SphereManifold<9>());
@@ -1657,6 +1743,19 @@ double RunGravityCalibPipelineB(
     ceres::Solver::Options so;
     so.max_num_iterations = options.max_solver_iters;
     so.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
+    if (options.linear_solver == 3) {
+      // Every residual touches exactly one F: eliminate them, leaving the
+      // calibration blocks.
+      so.linear_solver_type = ceres::SPARSE_SCHUR;
+      auto* ord = new ceres::ParameterBlockOrdering;
+      for (size_t p = 0; p < pairs.size(); ++p)
+        if (problem.HasParameterBlock(Fs[p].data()))
+          ord->AddElementToGroup(Fs[p].data(), 0);
+      for (auto& c : calib)
+        if (problem.HasParameterBlock(c.data()))
+          ord->AddElementToGroup(c.data(), 1);
+      so.linear_solver_ordering.reset(ord);
+    }
     so.num_threads = CeresThreads(options.num_threads);
     so.logging_type = ceres::SILENT;
     ceres::Solver::Summary summary;
@@ -1665,7 +1764,7 @@ double RunGravityCalibPipelineB(
     for (int m = 3; m < K; ++m) d << (m > 3 ? "," : "") << calib[0][m];
     LOG(INFO) << "Pipeline B step 5 round " << round + 1 << " (thr=" << thresh
               << ", " << num_res << " res): dist=[" << d.str() << "]; "
-              << summary.BriefReport();
+              << (std::getenv("GA_FULL_REPORT") ? summary.FullReport() : summary.BriefReport());
   }
   // Members inherit their group's optimized calibration. One group => exactly
   // the old `for (n = 1..) calib[n] = calib[0];` broadcast.
@@ -1912,7 +2011,7 @@ double RunGravityCalibPipelineB(
         poses[p].t = ts[p].normalized();
       }
       LOG(INFO) << "Pipeline B step 7 (essential averaging): f " << fs.str()
-                << ", " << num_terms << " pairs; " << summary.BriefReport();
+                << ", " << num_terms << " pairs; " << (std::getenv("GA_FULL_REPORT") ? summary.FullReport() : summary.BriefReport());
     }
   }
 

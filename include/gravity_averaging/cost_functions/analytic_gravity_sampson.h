@@ -23,6 +23,7 @@
 #include <ceres/ceres.h>
 #include <ceres/jet.h>
 
+#include <cmath>
 #include <vector>
 
 namespace colmap {}  // Named here so the using-directive below is valid
@@ -78,6 +79,53 @@ void PolynomialDivisionParamJac(const double* px, double s, const double* c,
     (*dJz)(1, 2 + m) = (2.0 * m) * r2p * y * inv;
     r2p *= r2;
   }
+}
+
+// Closed-form gradient of SampsonErrorJac (double), replacing a Jet<double,19>
+// over (E, ray_i, ray_j, Jz_i, Jz_j). With u = E^T r_j, w = E r_i,
+// a = u^T J_i, b = w^T J_j, d = |a|^2 + |b|^2, S = r_j^T E r_i / sqrt(d):
+//   dS = (dnum - (num/d) * dd/2) / sqrt(d),
+//   dnum/dE = r_j r_i^T, dnum/dr_i = u, dnum/dr_j = w,
+//   dd/2 /dE = r_j (J_i a^T)^T + (J_j b^T) r_i^T, dd/2 /dr_i = E^T J_j b^T,
+//   dd/2 /dr_j = E J_i a^T, dd/2 /dJz_i = a u_z, dd/2 /dJz_j = b w_z.
+// Matches the Jet version to machine precision (tests/test_gravity_sampson.cc).
+struct SampsonGradient {
+  double s = 0;
+  Eigen::Matrix<double, 1, 9> dE;  // row-major E
+  Eigen::Matrix<double, 1, 3> dri, drj;
+  Eigen::Matrix<double, 1, 2> dJzi, dJzj;
+};
+
+inline void SampsonErrorGrad(const Eigen::Matrix3d& E, const Eigen::Vector3d& ri,
+                             const Eigen::Vector3d& rj,
+                             const Eigen::Matrix<double, 3, 2>& Ji,
+                             const Eigen::Matrix<double, 3, 2>& Jj,
+                             SampsonGradient* g) {
+  const Eigen::Vector3d u = E.transpose() * rj;
+  const Eigen::Vector3d w = E * ri;
+  const double num = rj.dot(w);
+  const Eigen::Vector2d a = Ji.transpose() * u;
+  const Eigen::Vector2d b = Jj.transpose() * w;
+  const double d = a.squaredNorm() + b.squaredNorm();
+  if (d <= 0) {
+    g->s = 0;
+    g->dE.setZero(); g->dri.setZero(); g->drj.setZero();
+    g->dJzi.setZero(); g->dJzj.setZero();
+    return;
+  }
+  const double inv_sd = 1.0 / std::sqrt(d);
+  const double c = num / d;
+  const Eigen::Vector3d A = Ji * a;  // J_i a^T
+  const Eigen::Vector3d B = Jj * b;  // J_j b^T
+  g->s = num * inv_sd;
+  const Eigen::Matrix3d dE =
+      (rj * ri.transpose() - c * (rj * A.transpose() + B * ri.transpose())) *
+      inv_sd;
+  for (int q = 0; q < 9; ++q) g->dE(q) = dE(q / 3, q % 3);
+  g->dri = ((u - c * (E.transpose() * B)) * inv_sd).transpose();
+  g->drj = ((w - c * (E * A)) * inv_sd).transpose();
+  g->dJzi = (-c * u.z() * inv_sd) * a.transpose();
+  g->dJzj = (-c * w.z() * inv_sd) * b.transpose();
 }
 
 // One pair's cache: fixed geometry (pixels/scale) + pointers to the live ceres
@@ -142,25 +190,14 @@ struct GravityPair {
         res[k] = SampsonErrorJac<double>(E, ri, rj, Ji, Jj);
         continue;
       }
-      // small Sampson-Jet over (E[9], ri[3], rj[3], Jzi[2], Jzj[2]) = 19
-      using J19 = ceres::Jet<double, 19>;
-      Eigen::Matrix<J19, 3, 3> Em;
-      for (int q = 0; q < 9; ++q) Em(q / 3, q % 3) = J19(E(q / 3, q % 3), q);
-      Eigen::Matrix<J19, 3, 1> rim(J19(ri[0], 9), J19(ri[1], 10), J19(ri[2], 11));
-      Eigen::Matrix<J19, 3, 1> rjm(J19(rj[0], 12), J19(rj[1], 13), J19(rj[2], 14));
-      Eigen::Matrix<J19, 3, 2> Jim, Jjm;
-      Jim << J19(Ji(0, 0)), J19(Ji(0, 1)), J19(Ji(1, 0)), J19(Ji(1, 1)),
-          J19(Ji(2, 0), 15), J19(Ji(2, 1), 16);
-      Jjm << J19(Jj(0, 0)), J19(Jj(0, 1)), J19(Jj(1, 0)), J19(Jj(1, 1)),
-          J19(Jj(2, 0), 17), J19(Jj(2, 1), 18);
-      const J19 s = SampsonErrorJac<J19>(Em, rim, rjm, Jim, Jjm);
-      res[k] = s.a;
-      Eigen::Matrix<double, 1, 9> dSdE;
-      for (int q = 0; q < 9; ++q) dSdE(q) = s.v[q];
-      Eigen::Matrix<double, 1, 3> dSdri, dSdrj;
-      for (int q = 0; q < 3; ++q) { dSdri(q) = s.v[9 + q]; dSdrj(q) = s.v[12 + q]; }
-      Eigen::Matrix<double, 1, 2> dSdJzi, dSdJzj;
-      for (int q = 0; q < 2; ++q) { dSdJzi(q) = s.v[15 + q]; dSdJzj(q) = s.v[17 + q]; }
+      SampsonGradient sg;
+      SampsonErrorGrad(E, ri, rj, Ji, Jj, &sg);
+      res[k] = sg.s;
+      const Eigen::Matrix<double, 1, 9>& dSdE = sg.dE;
+      const Eigen::Matrix<double, 1, 3>& dSdri = sg.dri;
+      const Eigen::Matrix<double, 1, 3>& dSdrj = sg.drj;
+      const Eigen::Matrix<double, 1, 2>& dSdJzi = sg.dJzi;
+      const Eigen::Matrix<double, 1, 2>& dSdJzj = sg.dJzj;
       // pose chain
       const Eigen::Matrix<double, 1, 10> dSdpose = dSdE * dEdpose;
       Jg_i[k] = dSdpose.template segment<3>(0);
@@ -180,23 +217,28 @@ struct GravityPair {
 
 // EvaluationCallback: fill every pair's cache once per evaluation point
 // (parallel over pairs). Mirrors PRaDA's SampsonErrorEvaluationCallback.
-template <int K>
-struct GravitySampsonEvalCallback : public ceres::EvaluationCallback {
-  explicit GravitySampsonEvalCallback(std::vector<GravityPair<K>>* pairs)
-      : pairs_(pairs) {}
+// Works for any pair cache with Fill(bool); the pool is created once, not per
+// evaluation.
+template <typename Pair>
+struct PairCacheEvalCallback : public ceres::EvaluationCallback {
+  PairCacheEvalCallback(std::vector<Pair>* pairs, int num_threads)
+      : pairs_(pairs), pool_(num_threads) {}
   void PrepareForEvaluation(bool evaluate_jacobians,
                             bool new_evaluation_point) override {
     if (!evaluate_jacobians && !new_evaluation_point) return;
-    ThreadPool pool(ThreadPool::kMaxNumThreads);
     for (size_t p = 0; p < pairs_->size(); ++p) {
-      pool.AddTask([this, p, evaluate_jacobians]() {
+      pool_.AddTask([this, p, evaluate_jacobians]() {
         (*pairs_)[p].Fill(evaluate_jacobians);
       });
     }
-    pool.Wait();
+    pool_.Wait();
   }
-  std::vector<GravityPair<K>>* pairs_;
+  std::vector<Pair>* pairs_;
+  ThreadPool pool_;
 };
+
+template <int K>
+using GravitySampsonEvalCallback = PairCacheEvalCallback<GravityPair<K>>;
 
 // Per-correspondence analytic cost (per-image calib: two calib blocks).
 // params: g_i[3], g_j[3], yaw[1], t[3], calib_i[K], calib_j[K].
@@ -250,6 +292,186 @@ class GravityPairAnalyticSharedCost
 
  private:
   const GravityPair<K>* pair_;
+  const int idx_;
+};
+
+// Same costs with (yaw, t) in ONE 4-vector block [yaw, t0, t1, t2]. Each
+// residual then touches exactly one per-pair block, which is what Schur
+// elimination needs (Ceres requires the eliminated blocks to be an
+// independent set; separate yaw and t blocks share every residual).
+// params: g_i[3], g_j[3], pose[4], calib_i[K], calib_j[K].
+template <int K>
+class GravityPairAnalyticPoseCost
+    : public ceres::SizedCostFunction<1, 3, 3, 4, K, K> {
+ public:
+  GravityPairAnalyticPoseCost(const GravityPair<K>* pair, int idx)
+      : pair_(pair), idx_(idx) {}
+  bool Evaluate(double const* const* /*params*/, double* residuals,
+                double** jac) const override {
+    residuals[0] = pair_->res[idx_];
+    if (jac) {
+      if (jac[0]) { Eigen::Map<Eigen::Matrix<double, 1, 3>> m(jac[0]); m = pair_->Jg_i[idx_]; }
+      if (jac[1]) { Eigen::Map<Eigen::Matrix<double, 1, 3>> m(jac[1]); m = pair_->Jg_j[idx_]; }
+      if (jac[2]) {
+        jac[2][0] = pair_->Jyaw[idx_];
+        for (int q = 0; q < 3; ++q) jac[2][1 + q] = pair_->Jt[idx_](q);
+      }
+      if (jac[3]) { Eigen::Map<Eigen::Matrix<double, 1, K>> m(jac[3]); m = pair_->Jc_i[idx_]; }
+      if (jac[4]) { Eigen::Map<Eigen::Matrix<double, 1, K>> m(jac[4]); m = pair_->Jc_j[idx_]; }
+    }
+    return true;
+  }
+
+ private:
+  const GravityPair<K>* pair_;
+  const int idx_;
+};
+
+// Shared-calib variant of GravityPairAnalyticPoseCost.
+// params: g_i[3], g_j[3], pose[4], calib[K].
+template <int K>
+class GravityPairAnalyticPoseSharedCost
+    : public ceres::SizedCostFunction<1, 3, 3, 4, K> {
+ public:
+  GravityPairAnalyticPoseSharedCost(const GravityPair<K>* pair, int idx)
+      : pair_(pair), idx_(idx) {}
+  bool Evaluate(double const* const* /*params*/, double* residuals,
+                double** jac) const override {
+    residuals[0] = pair_->res[idx_];
+    if (jac) {
+      if (jac[0]) { Eigen::Map<Eigen::Matrix<double, 1, 3>> m(jac[0]); m = pair_->Jg_i[idx_]; }
+      if (jac[1]) { Eigen::Map<Eigen::Matrix<double, 1, 3>> m(jac[1]); m = pair_->Jg_j[idx_]; }
+      if (jac[2]) {
+        jac[2][0] = pair_->Jyaw[idx_];
+        for (int q = 0; q < 3; ++q) jac[2][1 + q] = pair_->Jt[idx_](q);
+      }
+      if (jac[3]) {
+        Eigen::Map<Eigen::Matrix<double, 1, K>> m(jac[3]);
+        m = pair_->Jc_i[idx_] + pair_->Jc_j[idx_];
+      }
+    }
+    return true;
+  }
+
+ private:
+  const GravityPair<K>* pair_;
+  const int idx_;
+};
+
+// ---------------------------------------------------------------------------
+// Projective stage (pipeline 2, step 5): analytic version of
+// FundamentalCalibSampsonCostFunctor{,2}. Free per-pair F (row-major, 9) on
+// DISTORTION-ONLY rays: each ray's z and the z-row of its pixel Jacobian are
+// divided by that view's focal. The per-pair cache is filled once per
+// evaluation point by PairCacheEvalCallback; the cost functions copy it.
+template <int K>
+struct FundamentalPair {
+  bool shared = false;
+  double* F = nullptr;
+  double *c_i = nullptr, *c_j = nullptr;
+  double scale_i = 1, scale_j = 1;
+  std::vector<Eigen::Vector2d> px_i, px_j;
+
+  std::vector<double> res;
+  std::vector<Eigen::Matrix<double, 1, 9>> JF;
+  std::vector<Eigen::Matrix<double, 1, K>> Jc_i, Jc_j;
+
+  // Ray, its pixel Jacobian and their calib derivatives, all divided by f.
+  static void Lift(const double* px, double s, const double* c,
+                   Eigen::Vector3d* r, Eigen::Matrix<double, 3, 2>* J,
+                   Eigen::Matrix<double, 3, K>* dr,
+                   Eigen::Matrix<double, 2, K>* dJz) {
+    PolynomialDivisionMap<double, K>(px, s, c, r, J);
+    const double inv_f = 1.0 / c[0];
+    if (dr) {
+      PolynomialDivisionParamJac<K>(px, s, c, dr, dJz);
+      // d(z/f) = dz/f - z/f^2 df ;  d(Jz/f) = dJz/f - Jz/f^2 df
+      dr->row(2) *= inv_f;
+      (*dr)(2, 0) -= (*r)(2) * inv_f * inv_f;
+      *dJz *= inv_f;
+      dJz->col(0) -= J->row(2).transpose() * inv_f * inv_f;
+    }
+    (*r)(2) *= inv_f;
+    (*J)(2, 0) *= inv_f;
+    (*J)(2, 1) *= inv_f;
+  }
+
+  void Fill(bool jacobians) {
+    const int m = static_cast<int>(px_i.size());
+    res.resize(m);
+    if (jacobians) { JF.resize(m); Jc_i.resize(m); Jc_j.resize(m); }
+    const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> Fm(F);
+    const Eigen::Matrix3d E = Fm;
+    Eigen::Matrix<double, 3, K> dri, drj;
+    Eigen::Matrix<double, 2, K> dJi, dJj;
+    for (int k = 0; k < m; ++k) {
+      Eigen::Vector3d ri, rj;
+      Eigen::Matrix<double, 3, 2> Ji, Jj;
+      const double pi_[2] = {px_i[k].x(), px_i[k].y()};
+      const double pj_[2] = {px_j[k].x(), px_j[k].y()};
+      if (!jacobians) {
+        Lift(pi_, scale_i, c_i, &ri, &Ji, nullptr, nullptr);
+        Lift(pj_, scale_j, c_j, &rj, &Jj, nullptr, nullptr);
+        res[k] = SampsonErrorJac<double>(E, ri, rj, Ji, Jj);
+        continue;
+      }
+      Lift(pi_, scale_i, c_i, &ri, &Ji, &dri, &dJi);
+      Lift(pj_, scale_j, c_j, &rj, &Jj, &drj, &dJj);
+      SampsonGradient sg;
+      SampsonErrorGrad(E, ri, rj, Ji, Jj, &sg);
+      res[k] = sg.s;
+      JF[k] = sg.dE;
+      Jc_i[k] = sg.dri * dri + sg.dJzi * dJi;
+      Jc_j[k] = sg.drj * drj + sg.dJzj * dJj;
+    }
+  }
+};
+
+// params: F[9], calib_i[K], calib_j[K].
+template <int K>
+class FundamentalPairAnalyticCost
+    : public ceres::SizedCostFunction<1, 9, K, K> {
+ public:
+  FundamentalPairAnalyticCost(const FundamentalPair<K>* pair, int idx)
+      : pair_(pair), idx_(idx) {}
+  bool Evaluate(double const* const* /*params*/, double* residuals,
+                double** jac) const override {
+    residuals[0] = pair_->res[idx_];
+    if (jac) {
+      if (jac[0]) { Eigen::Map<Eigen::Matrix<double, 1, 9>> m(jac[0]); m = pair_->JF[idx_]; }
+      if (jac[1]) { Eigen::Map<Eigen::Matrix<double, 1, K>> m(jac[1]); m = pair_->Jc_i[idx_]; }
+      if (jac[2]) { Eigen::Map<Eigen::Matrix<double, 1, K>> m(jac[2]); m = pair_->Jc_j[idx_]; }
+    }
+    return true;
+  }
+
+ private:
+  const FundamentalPair<K>* pair_;
+  const int idx_;
+};
+
+// Shared-calib variant. params: F[9], calib[K].
+template <int K>
+class FundamentalPairAnalyticSharedCost
+    : public ceres::SizedCostFunction<1, 9, K> {
+ public:
+  FundamentalPairAnalyticSharedCost(const FundamentalPair<K>* pair, int idx)
+      : pair_(pair), idx_(idx) {}
+  bool Evaluate(double const* const* /*params*/, double* residuals,
+                double** jac) const override {
+    residuals[0] = pair_->res[idx_];
+    if (jac) {
+      if (jac[0]) { Eigen::Map<Eigen::Matrix<double, 1, 9>> m(jac[0]); m = pair_->JF[idx_]; }
+      if (jac[1]) {
+        Eigen::Map<Eigen::Matrix<double, 1, K>> m(jac[1]);
+        m = pair_->Jc_i[idx_] + pair_->Jc_j[idx_];
+      }
+    }
+    return true;
+  }
+
+ private:
+  const FundamentalPair<K>* pair_;
   const int idx_;
 };
 

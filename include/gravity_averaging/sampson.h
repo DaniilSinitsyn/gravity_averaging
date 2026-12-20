@@ -79,10 +79,8 @@ struct GravitySampsonOptions {
   // (verified: two runs identical to the last bit in focal, principal point,
   // gravity, coefficients and inlier fraction).
   //
-  // -1 keeps the historical defaults, which were NOT the same number in both
-  // places: the per-pair pools took every hardware thread
-  // (ThreadPool::kMaxNumThreads) while Ceres was pinned at 8. Anything
-  // positive sets both.
+  // -1 uses every hardware thread, both in Ceres and in the per-pair pools
+  // (Ceres used to be pinned at 8). Anything positive sets both.
   int num_threads = -1;
   // Global stage rounds with geometrically annealed (threshold, Cauchy scale):
   // round r uses factor loose_factor^((R-1-r)/(R-1)), ending at 1. Early
@@ -155,10 +153,15 @@ struct GravitySampsonOptions {
   // computed ONCE per pair per iteration instead of per correspondence. Set
   // false to fall back to the (verified-equivalent) autodiff path.
   bool use_analytic_sampson = true;
-  // Linear solver for the global staged solve: 0=SPARSE_NORMAL_CHOLESKY,
-  // 1=ITERATIVE_SCHUR (per-pair yaw/t eliminated first via ordering), 2=CGNR,
-  // 3=SPARSE_SCHUR. The staged Sampson has many per-pair (yaw,t) blocks + a few
-  // shared (gravity, calib) -> a BA-like structure where Schur can win.
+  // Linear solver for the global solves (projective step 5 and the staged
+  // Sampson): 0=SPARSE_NORMAL_CHOLESKY, 1=ITERATIVE_SCHUR, 2=CGNR,
+  // 3=SPARSE_SCHUR. Both problems have many small per-pair blocks (F, or the
+  // merged (yaw, t)) and few shared ones (gravity, calib), so Schur eliminates
+  // the per-pair blocks and factors only the shared system. Schur in the
+  // staged Sampson needs use_analytic_sampson (merged pose block); otherwise
+  // it falls back to SPARSE_NORMAL_CHOLESKY. Step 5 honours 0 and 3 only.
+  // Measured on a 544-image ScanNet++ scene, Schur costs 0.23-0.37 s per
+  // iteration against 0.08-0.19 s for the normal Cholesky, so 0 stays default.
   int linear_solver = 0;
   // Run the pairwise Hartley focal init (degensac F + Hartley extraction).
   // Disable when the caller supplies a full external calibration init (e.g.
