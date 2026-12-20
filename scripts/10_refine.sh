@@ -20,8 +20,21 @@ refine_one() {
   [ -f "$dst/refined.db" ] && { echo "skip $scene"; return; }
 
   # Gravity and calibration priors from the scene's GeoCalib output.
+  # --scale is the image normalisation max(width, height); it converts
+  # GeoCalib's k1 into our c_1 and differs per dataset, so read it from the
+  # database rather than assuming one value.
+  local scale
+  scale=$("$PYTHON" - "$src/db.db" <<'EOF'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+w, h = con.execute("SELECT width, height FROM cameras LIMIT 1").fetchone()
+print(max(int(w), int(h)))
+EOF
+) || { echo "FAIL scale $scene"; return; }
+
   "$PYTHON" "$REPO/benchmark/export_geocalib.py" \
       --geocalib "$src/geocalib.npz" --out-prefix "$dst/priors" \
+      --scale "$scale" \
       > "$dst/priors.log" 2>&1 || { echo "FAIL priors $scene"; return; }
 
   # Refine into a COPY: the pass rewrites the camera and invalidates the
